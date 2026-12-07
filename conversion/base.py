@@ -1450,7 +1450,7 @@ class ModelBase:
         self._has_ple |= is_ple
         return is_ple if self.ple_only else not is_ple
 
-    def prepare_tensors(self):
+    def _prepare_checkpoint_tensors(self):
         # detect NVFP4 quantization (ModelOpt and Compressed-tensors formats)
         quantization_config = self.hparams.get("quantization_config") or {}
         quant_algo = quantization_config.get("quant_algo")
@@ -1548,6 +1548,9 @@ class ModelBase:
 
         self.prepare_gate_up_fusion()
         self.prepare_qkv_fusion()
+
+    def prepare_tensors(self):
+        self._prepare_checkpoint_tensors()
 
         # Handle empty tensor_map for models with block_count=0 (like MobileNetV5)
         if self.tensor_map.mapping:

@@ -1228,17 +1228,30 @@ private:
 
         const bool is_resume = sleeping;
 
+        const auto & spec_params = params.speculative;
+        const bool has_mmproj = !params.mmproj.path.empty();
+        const bool has_draft = spec_params.has_dft();
+        const bool has_solospec = spec_params.has_solospec();
+        const bool spec_mtp = std::find(spec_params.types.begin(),
+                                        spec_params.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != spec_params.types.end();
+        const bool has_spec = has_draft || spec_mtp;
+
+        const bool has_spec_lora = !spec_params.draft.lora_path.empty();
+        if (has_solospec != has_spec_lora) {
+            SRV_ERR("%s\n", has_solospec ? "draft-solospec requires --spec-lora" :
+                    "--spec-lora requires --spec-type draft-solospec");
+            return false;
+        }
+        if (has_solospec && (has_spec || !params.lora_adapters.empty() || has_mmproj || spec_params.draft.probabilistic)) {
+            SRV_ERR("%s", "draft-solospec requires a text target without target LoRA, no separate draft context, and greedy draft sampling\n");
+            return false;
+        }
+
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
-
-        const bool has_mmproj = !params.mmproj.path.empty();
-        const bool has_draft = params.speculative.has_dft();
-        const bool spec_mtp = std::find(params_base.speculative.types.begin(),
-                                        params_base.speculative.types.end(),
-                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-        const bool has_spec = has_draft || spec_mtp;
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -1514,15 +1527,21 @@ private:
         }
 
         // try speculative decoding
+        if (has_solospec) {
+            params_base.speculative.draft.ctx_tgt = ctx_tgt;
+        }
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
+                if (has_solospec || params_base.speculative.has_synth()) {
                     return false;
                 }
             }
+        } else if (has_solospec) {
+            SRV_ERR("%s", "SoloSpec requires target memory that supports sequence rollback\n");
+            return false;
         }
 
         if (ctx_dft) {
@@ -2021,6 +2040,9 @@ private:
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
+
+            // SoloSpec reads raw logits from both passes and must not run the target sampler during drafting.
+            use_backend_sampling &= !params_base.speculative.has_solospec();
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;

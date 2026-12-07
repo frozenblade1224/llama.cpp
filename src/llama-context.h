@@ -162,6 +162,8 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_solospec(const llama_batch_ext & batch, llama_seq_id seq_id, llama_pos pos,
+            llama_adapter_lora * adapter, const std::shared_ptr<const llama_draft_solospec_config> & config);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -455,6 +457,9 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    llama_adapter_loras solospec_loras;
+    uint32_t solospec_extra_graph_nodes = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

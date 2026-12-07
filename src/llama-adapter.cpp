@@ -7,6 +7,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -148,6 +149,19 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     return nullptr;
 }
 
+ggml_tensor * llama_adapter_lora::get_draft_weight(const ggml_tensor * w) const {
+    if (draft_weights.empty()) {
+        return nullptr;
+    }
+    const auto it = draft_weights.find(w->name);
+    return it == draft_weights.end() ? nullptr : it->second;
+}
+
+ggml_tensor * llama_adapter_lora::get_draft_scale(const ggml_tensor * w) const {
+    const auto it = draft_weights.find(std::string(w->name) + ".scale");
+    return it == draft_weights.end() ? nullptr : it->second;
+}
+
 static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter) {
     ggml_context * ctx_init;
     gguf_init_params meta_gguf_params = {
@@ -164,6 +178,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
     // must come after gguf_init_from_file_ptr, the llama_file constructor moves the file position
     llama_file gguf_file(file);
+    bool dense = false;
+    bool scaled_weights = false;
+    bool allow_nvfp4 = false;
 
     // check metadata
     {
@@ -214,8 +231,26 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
 
         auto adapter_type = get_kv_str(llm_kv(LLM_KV_ADAPTER_TYPE));
-        if (adapter_type != "lora") {
-            throw std::runtime_error("expect adapter.type to be 'lora', but got: " + adapter_type);
+        dense = adapter_type == "solospec_dense";
+        if (adapter_type != "lora" && !dense) {
+            throw std::runtime_error("unsupported adapter.type: " + adapter_type);
+        }
+        if (dense && model.arch != LLM_ARCH_NEMOTRON_H && model.arch != LLM_ARCH_NEMOTRON_H_MOE) {
+            throw std::runtime_error("dense SoloSpec requires a Nemotron H target");
+        }
+
+        const char * encoding_key = "solospec.dense_weight_encoding";
+        const int encoding_id = gguf_find_key(gguf_ctx, encoding_key);
+        if (encoding_id >= 0) {
+            if (!dense || gguf_get_kv_type(gguf_ctx, encoding_id) != GGUF_TYPE_STRING) {
+                throw std::runtime_error("unsupported SoloSpec dense weight encoding");
+            }
+            const auto encoding = get_kv_str(encoding_key);
+            allow_nvfp4 = encoding == "nvfp4_scaled_f8_e4m3_bf16_round";
+            if (encoding != "f8_e4m3_bf16_round" && !allow_nvfp4) {
+                throw std::runtime_error("unsupported SoloSpec dense weight encoding: " + encoding);
+            }
+            scaled_weights = true;
         }
 
         adapter.alpha = get_kv_f32(llm_kv(LLM_KV_ADAPTER_LORA_ALPHA));
@@ -224,6 +259,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         const auto & key = llm_kv(LLM_KV_ADAPTER_ALORA_INVOCATION_TOKENS);
         const int kid = gguf_find_key(ctx_gguf.get(), key.c_str());
         if (kid >= 0) {
+            if (dense) {
+                throw std::runtime_error("dense SoloSpec does not support aLoRA invocation tokens");
+            }
             if (gguf_get_kv_type(ctx_gguf.get(), kid) != GGUF_TYPE_ARRAY) {
                 throw std::runtime_error("invalid gguf type for " + key);
             }
@@ -242,6 +280,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
     }
 
     int n_tensors = gguf_get_n_tensors(ctx_gguf.get());
+    if (dense && n_tensors == 0) {
+        throw std::runtime_error("dense SoloSpec adapter contains no weights");
+    }
 
     // contexts for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
@@ -264,37 +305,6 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         };
         return it->second;
     };
-
-    // bundle lora_a and lora_b into pairs
-    std::map<std::string, llama_adapter_lora_weight> ab_map;
-    auto str_endswith = [](const std::string & str, const std::string & suffix) {
-        return str.size() >= suffix.size() && str.compare(str.size()-suffix.size(), suffix.size(), suffix) == 0;
-    };
-
-    for (ggml_tensor * cur = ggml_get_first_tensor(ctx.get()); cur; cur = ggml_get_next_tensor(ctx.get(), cur)) {
-        std::string name(cur->name);
-        if (str_endswith(name, ".lora_a")) {
-            replace_all(name, ".lora_a", "");
-            if (ab_map.find(name) == ab_map.end()) {
-                ab_map[name] = llama_adapter_lora_weight(cur, nullptr);
-            } else {
-                ab_map[name].a = cur;
-            }
-        } else if (str_endswith(name, ".lora_b")) {
-            replace_all(name, ".lora_b", "");
-            if (ab_map.find(name) == ab_map.end()) {
-                ab_map[name] = llama_adapter_lora_weight(nullptr, cur);
-            } else {
-                ab_map[name].b = cur;
-            }
-        } else if (str_endswith(name, "_norm.weight")) {
-            // TODO: add support for norm vector
-            // for now, we don't really care because most adapters still work fine without it
-            continue;
-        } else {
-            throw std::runtime_error("LoRA tensor '" + name + "' has unexpected suffix");
-        }
-    }
 
     // get extra buffer types of the CPU
     // TODO: a more general solution for non-CPU extra buft should be implemented in the future
@@ -319,27 +329,15 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
     }
 
-    // add tensors
-    for (auto & it : ab_map) {
-        const std::string & name = it.first;
-        llama_adapter_lora_weight & w = it.second;
-        bool is_token_embd = str_endswith(name, "token_embd.weight");
-
-        if (!w.a || !w.b) {
-            throw std::runtime_error("LoRA tensor pair for '" + name + "' is missing one component");
-        }
-
-        // device buft and device ctx
+    auto get_model_tensor = [&](const std::string & name) {
         const auto * model_tensor = model.get_tensor(name.c_str());
-        if (!model_tensor) {
-            throw std::runtime_error("LoRA tensor '" + name + "' does not exist in base model (hint: maybe wrong base model?)");
+        if (!model_tensor || !model_tensor->buffer) {
+            throw std::runtime_error("adapter tensor '" + name + "' does not have an allocated tensor in the base model");
         }
-        // build_lora_mm feeds a folded weight's LoRA delta the primal input, so folded matmul weights are fine;
-        // a latent lookup table (token_embd, also the head when the output is tied) stores rotated rows, refuse it
-        if (model.hdmd.inverse_blocks.count(name)) {
-            throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
-        }
+        return model_tensor;
+    };
 
+    auto get_dev_ctx = [&](const ggml_tensor * model_tensor) {
         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
 
         // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
@@ -357,30 +355,120 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             }
         }
 
-        LLAMA_LOG_DEBUG("%s: lora for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
+        LLAMA_LOG_DEBUG("%s: adapter for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
+        auto * dev_ctx = ctx_for_buft(buft);
+        if (!dev_ctx) {
+            throw std::runtime_error("failed to allocate adapter tensor context");
+        }
+        return dev_ctx;
+    };
 
-        ggml_context * dev_ctx = ctx_for_buft(buft);
-        // validate tensor shape
-        if (is_token_embd) {
-            // expect B to be non-transposed, A and B are flipped; see llm_build_inp_embd()
-            if (model_tensor->ne[0] != w.b->ne[1] || model_tensor->ne[1] != w.a->ne[1]) {
-                throw std::runtime_error("tensor '" + name + "' has incorrect shape (hint: maybe wrong base model?)");
+    auto dup_tensor = [](ggml_context * dev_ctx, ggml_tensor * src) {
+        auto * dst = ggml_dup_tensor(dev_ctx, src);
+        ggml_set_name(dst, src->name);
+        return dst;
+    };
+
+    // Record the source and destination pairs for the common data upload.
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tensors;
+    if (dense) {
+        static constexpr char scale_suffix[] = ".scale";
+        for (auto * src = ggml_get_first_tensor(ctx.get()); src; src = ggml_get_next_tensor(ctx.get(), src)) {
+            const std::string name(src->name);
+            if (scaled_weights && name.size() > sizeof(scale_suffix) - 1 &&
+                    name.compare(name.size() - (sizeof(scale_suffix) - 1), sizeof(scale_suffix) - 1, scale_suffix) == 0) {
+                continue;
             }
-        } else {
-            if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1]) {
-                throw std::runtime_error("tensor '" + name + "' has incorrect shape (hint: maybe wrong base model?)");
+            const auto * model_tensor = get_model_tensor(name);
+            bool mixer = false;
+            for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+                const auto & layer = model.layers[il];
+                if (model_tensor == layer.ssm_in || model_tensor == layer.ssm_out || model_tensor == layer.wqkv ||
+                        model_tensor == layer.wq || model_tensor == layer.wk || model_tensor == layer.wv || model_tensor == layer.wo) {
+                    mixer = true;
+                    break;
+                }
             }
-            if (w.a->ne[1] != w.b->ne[0]) {
-                throw std::runtime_error("lora_a tensor is not transposed (hint: adapter from \"finetune\" example is no longer supported)");
+            const bool valid_type = scaled_weights ?
+                (src->type == GGML_TYPE_F8_E4M3 || (allow_nvfp4 && src->type == GGML_TYPE_NVFP4)) :
+                (src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_BF16);
+            if (!mixer || !ggml_is_matrix(src) || !ggml_are_same_shape(src, model_tensor) || !valid_type) {
+                throw std::runtime_error("dense SoloSpec tensor '" + name + "' must match a supported base mixer projection");
+            }
+
+            auto * dev_ctx = get_dev_ctx(model_tensor);
+            auto * dst = dup_tensor(dev_ctx, src);
+            if (!adapter.draft_weights.emplace(name, dst).second) {
+                throw std::runtime_error("duplicate dense SoloSpec tensor '" + name + "'");
+            }
+            tensors.emplace_back(src, dst);
+            if (scaled_weights) {
+                const std::string scale_name = name + scale_suffix;
+                auto * scale_src = ggml_get_tensor(ctx.get(), scale_name.c_str());
+                if (!scale_src || scale_src->type != GGML_TYPE_F32 || !ggml_is_scalar(scale_src)) {
+                    throw std::runtime_error("packed SoloSpec tensor '" + name + "' requires an F32 scalar '" + scale_name + "'");
+                }
+                auto * scale_dst = dup_tensor(dev_ctx, scale_src);
+                if (!adapter.draft_weights.emplace(scale_name, scale_dst).second) {
+                    throw std::runtime_error("duplicate dense SoloSpec tensor '" + scale_name + "'");
+                }
+                tensors.emplace_back(scale_src, scale_dst);
+            }
+        }
+        if (scaled_weights && tensors.size() != static_cast<size_t>(n_tensors)) {
+            throw std::runtime_error("packed SoloSpec adapter has an unpaired scale tensor");
+        }
+    } else {
+        std::map<std::string, llama_adapter_lora_weight> ab_map;
+        auto str_endswith = [](const std::string & str, const std::string & suffix) {
+            return str.size() >= suffix.size() && str.compare(str.size()-suffix.size(), suffix.size(), suffix) == 0;
+        };
+
+        for (auto * cur = ggml_get_first_tensor(ctx.get()); cur; cur = ggml_get_next_tensor(ctx.get(), cur)) {
+            std::string name(cur->name);
+            if (str_endswith(name, ".lora_a")) {
+                replace_all(name, ".lora_a", "");
+                ab_map[name].a = cur;
+            } else if (str_endswith(name, ".lora_b")) {
+                replace_all(name, ".lora_b", "");
+                ab_map[name].b = cur;
+            } else if (!str_endswith(name, "_norm.weight")) {
+                throw std::runtime_error("LoRA tensor '" + name + "' has unexpected suffix");
             }
         }
 
-        // save tensor to adapter
-        ggml_tensor * tensor_a = ggml_dup_tensor(dev_ctx, w.a);
-        ggml_tensor * tensor_b = ggml_dup_tensor(dev_ctx, w.b);
-        ggml_set_name(tensor_a, w.a->name);
-        ggml_set_name(tensor_b, w.b->name);
-        adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
+        for (const auto & [name, w] : ab_map) {
+            if (!w.a || !w.b) {
+                throw std::runtime_error("LoRA tensor pair for '" + name + "' is missing one component");
+            }
+
+            const auto * model_tensor = get_model_tensor(name);
+            // Folded matmuls feed the LoRA delta the primal input. A latent lookup table stores rotated rows.
+            if (model.hdmd.inverse_blocks.count(name)) {
+                throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
+            }
+
+            if (str_endswith(name, "token_embd.weight")) {
+                // The embedding path expects non-transposed B and flips A and B.
+                if (model_tensor->ne[0] != w.b->ne[1] || model_tensor->ne[1] != w.a->ne[1]) {
+                    throw std::runtime_error("tensor '" + name + "' has incorrect shape (hint: maybe wrong base model?)");
+                }
+            } else {
+                if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1]) {
+                    throw std::runtime_error("tensor '" + name + "' has incorrect shape (hint: maybe wrong base model?)");
+                }
+                if (w.a->ne[1] != w.b->ne[0]) {
+                    throw std::runtime_error("lora_a tensor is not transposed (hint: adapter from \"finetune\" example is no longer supported)");
+                }
+            }
+
+            auto * dev_ctx = get_dev_ctx(model_tensor);
+            auto * tensor_a = dup_tensor(dev_ctx, w.a);
+            auto * tensor_b = dup_tensor(dev_ctx, w.b);
+            adapter.ab_map.emplace(name, llama_adapter_lora_weight(tensor_a, tensor_b));
+            tensors.emplace_back(w.a, tensor_a);
+            tensors.emplace_back(w.b, tensor_b);
+        }
     }
 
     // allocate tensors / buffers and zero
@@ -394,7 +482,8 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             if (!buf) {
                 throw std::runtime_error("failed to allocate buffer for lora adapter\n");
             }
-            LLAMA_LOG_INFO("%s: %10s LoRA buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0);
+            LLAMA_LOG_INFO("%s: %10s %s buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf.get()),
+                    dense ? "dense SoloSpec" : "LoRA", ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0);
             adapter.bufs.emplace_back(std::move(buf));
         }
     }
@@ -402,29 +491,36 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
     // set tensor data
     {
         std::vector<uint8_t> read_buf;
-        auto set_tensor = [&](ggml_tensor * orig, ggml_tensor * dev) {
-            const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), gguf_find_tensor(ctx_gguf.get(), orig->name));
+        const size_t file_size = gguf_file.size();
+        const size_t data_offset = gguf_get_data_offset(ctx_gguf.get());
+        for (const auto & [orig, dev] : tensors) {
+            const int64_t index = gguf_find_tensor(ctx_gguf.get(), orig->name);
+            if (index < 0) {
+                throw std::runtime_error(format("adapter tensor '%s' has no GGUF metadata", orig->name));
+            }
+            const size_t offset = gguf_get_tensor_offset(ctx_gguf.get(), index);
             const size_t size = ggml_nbytes(orig);
-            if (offs + size < offs || offs + size > gguf_file.size()) {
-                throw std::runtime_error(format("LoRA tensor '%s' data is not within the file bounds, file is corrupted or incomplete", orig->name));
+            if (data_offset > file_size || offset > file_size - data_offset || size > file_size - data_offset - offset) {
+                throw std::runtime_error(format("adapter tensor '%s' data is not within the file bounds", orig->name));
             }
             read_buf.resize(size);
-            gguf_file.seek(offs, SEEK_SET);
+            gguf_file.seek(data_offset + offset, SEEK_SET);
             gguf_file.read_raw(read_buf.data(), size);
+            if (scaled_weights && orig->type == GGML_TYPE_F32) {
+                float scale;
+                memcpy(&scale, read_buf.data(), sizeof(scale));
+                if (!std::isfinite(scale) || scale <= 0.0f) {
+                    throw std::runtime_error(format("packed SoloSpec tensor '%s' has an invalid scale", orig->name));
+                }
+            }
             ggml_backend_tensor_set(dev, read_buf.data(), 0, size);
-        };
-        for (auto & it : adapter.ab_map) {
-            auto orig = ab_map[it.first];
-            auto dev  = it.second;
-            set_tensor(orig.a, dev.a);
-            set_tensor(orig.b, dev.b);
         }
     }
 
     // register adapter with model
     model.loras.insert(&adapter);
 
-    LLAMA_LOG_INFO("%s: loaded %zu tensors from lora file\n", __func__, adapter.ab_map.size()*2);
+    LLAMA_LOG_INFO("%s: loaded %zu tensors from %s adapter\n", __func__, tensors.size(), dense ? "dense SoloSpec" : "LoRA");
 }
 
 llama_adapter_lora * llama_adapter_lora_init(llama_model * model, const char * path_lora) {

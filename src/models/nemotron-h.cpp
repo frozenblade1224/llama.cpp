@@ -218,6 +218,16 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
+        if (cparams.draft_solospec) {
+            const auto & skip = cparams.draft_solospec->skip_layers;
+            if (std::find(skip.begin(), skip.end(), il) != skip.end()) {
+                if (il == n_layer - 1 && crop_before_nextn(inp_out_ids) && !extract_final_inp) {
+                    inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+                }
+                continue;
+            }
+        }
+
         struct ggml_tensor * inpSA = inpL;
 
         // norm
@@ -303,8 +313,12 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
         ggml_tensor * inp_emb    = cur;
         ggml_tensor * inp_latent = cur;
 
+        auto mul_latent = [&](ggml_tensor * weight, ggml_tensor * input) {
+            return cparams.draft_solospec ? build_lora_mm(weight, input) : ggml_mul_mat(ctx0, weight, input);
+        };
+
         if (model.layers[il].ffn_latent_down) {
-            inp_latent = ggml_mul_mat(ctx0, model.layers[il].ffn_latent_down, cur);
+            inp_latent = mul_latent(model.layers[il].ffn_latent_down, cur);
         }
 
         ggml_tensor * router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
@@ -329,7 +343,7 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
         cb(moe_out, "ffn_moe_out", il);
 
         if (model.layers[il].ffn_latent_up) {
-            moe_out = ggml_mul_mat(ctx0, model.layers[il].ffn_latent_up, moe_out);
+            moe_out = mul_latent(model.layers[il].ffn_latent_up, moe_out);
         }
 
         ggml_tensor * ffn_shexp = build_ffn(inp_emb,

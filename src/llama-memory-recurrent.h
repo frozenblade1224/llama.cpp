@@ -53,6 +53,9 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    // State before pos, including a rollback that the next decode has yet to consume.
+    int32_t seq_state_row(llama_seq_id seq_id, llama_pos pos) const;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     bool prepare(const std::vector<llama_ubatch> & ubatches);
@@ -158,7 +161,8 @@ public:
     // used to create a batch processing context from a batch
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem,
-            std::vector<llama_ubatch> ubatches);
+            std::vector<llama_ubatch> ubatches,
+            int32_t read_only_row = -1);
 
     virtual ~llama_memory_recurrent_context();
 
@@ -186,6 +190,7 @@ public:
     ggml_tensor * get_p_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+    bool is_read_only() const { return read_only_row >= 0; }
 
 private:
     const llama_memory_status status;
@@ -202,4 +207,5 @@ private:
     //
 
     const bool is_full = false;
+    const int32_t read_only_row = -1;
 };

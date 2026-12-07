@@ -3,9 +3,20 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
+
+struct llama_draft_solospec_config {
+    bool shared = false;
+    int32_t top_k = 0;
+    std::vector<float> row_weights;
+    std::vector<std::pair<int32_t, int32_t>> reserved;
+    float weight_power = 1.0f;
+    std::vector<int32_t> skip_layers;
+};
 
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
@@ -55,6 +66,8 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
+
+    std::shared_ptr<const llama_draft_solospec_config> draft_solospec;
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;

@@ -83,6 +83,8 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
+    llama_memory_context_ptr init_draft_batch(llama_batch_allocr & balloc, uint32_t n_ubatch);
+
 private:
     const llama_hparams & hparams;
 
@@ -110,7 +112,8 @@ public:
     llama_memory_hybrid_context(
               llama_memory_hybrid * mem,
                   slot_info_vec_t   sinfos_attn,
-        std::vector<llama_ubatch>   ubatches);
+        std::vector<llama_ubatch>   ubatches,
+                          int32_t   read_only_row = -1);
 
     ~llama_memory_hybrid_context() = default;
 

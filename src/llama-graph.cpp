@@ -1243,15 +1243,19 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    if (inp_attn->self_k_idxs->buffer) {
+        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1809,6 +1813,30 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
+    if (cparams.draft_solospec) {
+        for (const auto & lora : *loras) {
+            if (auto * draft_weight = lora.first->get_draft_weight(w)) {
+                if (draft_weight->type == GGML_TYPE_F8_E4M3) {
+                    auto * scale = lora.first->get_draft_scale(w);
+                    GGML_ASSERT(scale);
+                    // Round the scaled draft weights to BF16 before the matmul.
+                    draft_weight = ggml_cast(ctx0, draft_weight, GGML_TYPE_F32);
+                    draft_weight = ggml_mul(ctx0, draft_weight, scale);
+                    draft_weight = ggml_cast(ctx0, draft_weight, GGML_TYPE_BF16);
+                }
+                auto * res = ggml_mul_mat(ctx0, draft_weight, cur);
+                prec_policy.apply(res);
+                if (draft_weight->type == GGML_TYPE_NVFP4) {
+                    auto * scale = lora.first->get_draft_scale(w);
+                    GGML_ASSERT(scale);
+                    ggml_prec_set_acc(res, GGML_PREC_BF16);
+                    return ggml_mul(ctx0, res, scale);
+                }
+                return res;
+            }
+        }
+    }
+
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
@@ -2322,6 +2350,113 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+class llm_graph_input_draft_moe : public llm_graph_input_i {
+public:
+    llm_graph_input_draft_moe(ggml_tensor * weights, std::vector<float> data) :
+        weights(weights), data(std::move(data)) {}
+
+    void set_input(const llama_ubatch *) override {
+        if (weights->buffer) {
+            ggml_backend_tensor_set(weights, data.data(), 0, ggml_nbytes(weights));
+        }
+    }
+
+    bool can_reuse(const llm_graph_params &) override {
+        // The graph checks the configuration and block shape before checking inputs.
+        return true;
+    }
+
+private:
+    ggml_tensor * weights;
+    std::vector<float> data;
+};
+
+static ggml_tensor * build_draft_moe_row_weights(
+        llm_graph_result * res, const llama_draft_solospec_config & config, int64_t n_rows) {
+    std::vector<float> row_weights(n_rows);
+    if (config.row_weights.empty()) {
+        static constexpr float first_weights[] = { 10.0f, 8.0f, 7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.5f, 2.0f, 1.5f };
+        for (int64_t i = 1; i < n_rows; ++i) {
+            row_weights[i] = i <= 20 ? 1.0f : 0.5f;
+        }
+        std::copy_n(first_weights, std::min<size_t>(std::size(first_weights), n_rows - 1), row_weights.begin() + 1);
+    } else {
+        std::copy_n(config.row_weights.begin(), n_rows, row_weights.begin());
+    }
+    const double sum = std::accumulate(row_weights.begin(), row_weights.end(), 0.0);
+    for (float & weight : row_weights) {
+        weight = static_cast<float>(weight / sum);
+    }
+
+    ggml_tensor * weights = ggml_new_tensor_2d(res->get_ctx(), GGML_TYPE_F32, 1, n_rows);
+    ggml_set_name(weights, "draft_moe_row_weights");
+    ggml_set_input(weights);
+    res->add_input(std::make_unique<llm_graph_input_draft_moe>(weights, std::move(row_weights)));
+    return weights;
+}
+
+static ggml_tensor * build_draft_moe_expert_ids(
+        ggml_context * ctx,
+        const llama_draft_solospec_config & config,
+        ggml_tensor * probs,
+        ggml_tensor * selection_probs,
+        ggml_tensor * bias,
+        ggml_tensor * weights,
+        int64_t top_k) {
+    const int64_t n_experts = probs->ne[0];
+    const int64_t n_rows = probs->ne[1];
+
+    ggml_tensor * weighted = ggml_mul(ctx, probs, weights);
+    ggml_tensor * score = ggml_sum_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, weighted)));
+    score = ggml_reshape_1d(ctx, score, n_experts);
+    if (bias) {
+        score = ggml_add(ctx, score, bias);
+    }
+
+    int64_t first_reserved_row = n_rows;
+    int64_t last_reserved_row = -1;
+    int32_t max_reserved_count = 0;
+    for (const auto & [row, count] : config.reserved) {
+        if (row < n_rows && count <= top_k) {
+            first_reserved_row = std::min<int64_t>(first_reserved_row, row);
+            last_reserved_row = std::max<int64_t>(last_reserved_row, row);
+            max_reserved_count = std::max(max_reserved_count, count);
+        }
+    }
+    ggml_tensor * reserved_ids = nullptr;
+    if (max_reserved_count > 0) {
+        ggml_tensor * keys = ggml_view_2d(ctx, selection_probs, n_experts, last_reserved_row - first_reserved_row + 1,
+                                        selection_probs->nb[1], first_reserved_row * selection_probs->nb[1]);
+        reserved_ids = ggml_argsort_top_k(ctx, keys, max_reserved_count);
+    }
+
+    // Higher-priority reservations overwrite the bonuses of lower-priority rows.
+    ggml_tensor * bonus = nullptr;
+    for (size_t i = config.reserved.size(); i > 0; --i) {
+        const auto [row, count] = config.reserved[i - 1];
+        if (row >= n_rows || count > top_k) {
+            continue;
+        }
+        ggml_tensor * ids = ggml_view_1d(ctx, reserved_ids, count,
+                                        (row - first_reserved_row) * reserved_ids->nb[1]);
+        ggml_tensor * values = ggml_view_2d(ctx, score, 1, count, score->nb[0], 0);
+        values = ggml_fill(ctx, values, 100.0f * static_cast<float>(config.reserved.size() - i + 1));
+        if (bonus == nullptr) {
+            bonus = ggml_reshape_2d(ctx, ggml_fill(ctx, score, 0.0f), 1, n_experts);
+        }
+        bonus = ggml_set_rows(ctx, bonus, values, ids);
+    }
+    if (bonus) {
+        score = ggml_add(ctx, score, ggml_reshape_1d(ctx, bonus, n_experts));
+    }
+
+    ggml_tensor * ids = ggml_argsort_top_k(ctx, score, top_k);
+    // The CUDA repeat kernel takes floating-point tensors. Expert IDs fit exactly in F32.
+    ids = ggml_cast(ctx, ids, GGML_TYPE_F32);
+    ids = ggml_repeat_4d(ctx, ids, top_k, n_rows, 1, 1);
+    return ggml_cast(ctx, ids, GGML_TYPE_I32);
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2402,6 +2537,26 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    const auto * draft = cparams.draft_solospec.get();
+    const bool draft_routing = draft && selected_experts_in == nullptr && n_tokens > 1 &&
+        n_tokens == ubatch.n_tokens && ubatch.n_seqs_unq == 1 && ubatch.embd && !ubatch.token;
+    const bool draft_shared = draft_routing && draft->shared && norm_w && !weight_before_ffn &&
+        arch != LLM_ARCH_GROVEMOE &&
+        (draft->row_weights.empty() || draft->row_weights.size() >= static_cast<size_t>(n_tokens)) &&
+        (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX ||
+         (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID && exp_probs_b)) &&
+        (hparams.n_expert_groups <= 1 || hparams.n_group_used == hparams.n_expert_groups);
+    int64_t draft_top_k = 0;
+    if (draft_routing && (!draft->shared || draft_shared)) {
+        const int64_t selectable_experts = hparams.n_expert_groups > 1
+            ? (n_expert / hparams.n_expert_groups) * hparams.n_group_used
+            : n_expert;
+        if (draft->top_k > 0 && draft->top_k <= selectable_experts) {
+            draft_top_k = draft->top_k;
+            n_expert_used = draft_top_k;
+        }
+    }
+
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
@@ -2464,7 +2619,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // select top n_group_used expert groups
     // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
-    if (hparams.n_expert_groups > 1 && n_tokens > 0) {
+    if (!draft_shared && hparams.n_expert_groups > 1 && n_tokens > 0) {
         const int64_t n_exp_per_group = n_expert / hparams.n_expert_groups;
 
         // organize experts into n_expert_groups
@@ -2489,7 +2644,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
-    if (selected_experts == nullptr) {
+    if (draft_shared) {
+        auto * row_weights = build_draft_moe_row_weights(res, *draft, n_tokens);
+        selected_experts = build_draft_moe_expert_ids(ctx0, *draft, probs, selection_probs, exp_probs_b, row_weights, n_expert_used);
+    } else if (selected_experts == nullptr) {
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
@@ -2507,6 +2665,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
+    if (draft_shared && draft->weight_power != 1.0f) {
+        weights = ggml_exp(ctx0, ggml_scale(ctx0, ggml_log(ctx0, weights), draft->weight_power));
+    }
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
@@ -2521,7 +2682,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
-        if (arch == LLM_ARCH_DEEPSEEK41) {
+        if (draft_shared) {
+            weights_sum = ggml_clamp(ctx0, weights_sum, 1e-20f, INFINITY);
+        } else if (arch == LLM_ARCH_DEEPSEEK41) {
             // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
         } else if (hparams.expert_weights_norm_eps > 0.0f) {
@@ -2775,7 +2938,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    const uint32_t n_expert_used_il = draft_top_k ? draft_top_k : hparams.n_expert_used(il);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 

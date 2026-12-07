@@ -417,6 +417,17 @@ llama_pos llama_memory_recurrent::seq_pos_max(llama_seq_id seq_id) const {
     return result;
 }
 
+int32_t llama_memory_recurrent::seq_state_row(llama_seq_id seq_id, llama_pos pos) const {
+    if (pos <= 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size) {
+        return -1;
+    }
+    const int32_t tail = cells[seq_id].tail;
+    if (tail < 0 || cells[tail].pos != pos - 1 || cells[tail].src < 0) {
+        return -1;
+    }
+    return (int32_t) (rs_idx[seq_id] * size) + cells[tail].src;
+}
+
 void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     if (seq_id < 0) {
         std::fill(rs_idx.begin(), rs_idx.end(), 0);
@@ -1292,7 +1303,8 @@ llama_memory_recurrent_context::llama_memory_recurrent_context(
 
 llama_memory_recurrent_context::llama_memory_recurrent_context(
         llama_memory_recurrent * mem,
-        std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)) {}
+        std::vector<llama_ubatch> ubatches,
+        int32_t read_only_row) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)), read_only_row(read_only_row) {}
 
 llama_memory_recurrent_context::~llama_memory_recurrent_context() = default;
 
@@ -1308,6 +1320,10 @@ bool llama_memory_recurrent_context::next() {
 
 bool llama_memory_recurrent_context::apply() {
     assert(!llama_memory_status_is_fail(status));
+
+    if (is_read_only()) {
+        return true;
+    }
 
     // no ubatches -> this is an update
     if (ubatches.empty()) {
@@ -1333,15 +1349,15 @@ const llama_ubatch & llama_memory_recurrent_context::get_ubatch() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_n_rs() const {
-    return is_full ? mem->size : mem->n;
+    return is_read_only() ? 1 : is_full ? mem->size : mem->n;
 }
 
 uint32_t llama_memory_recurrent_context::get_head() const {
-    return is_full ? 0 : mem->head;
+    return is_full || is_read_only() ? 0 : mem->head;
 }
 
 int32_t llama_memory_recurrent_context::get_rs_z() const {
-    return is_full ? 0 : mem->rs_z;
+    return is_read_only() ? -1 : is_full ? 0 : mem->rs_z;
 }
 
 uint32_t llama_memory_recurrent_context::get_size() const {
@@ -1361,6 +1377,11 @@ ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
+    if (is_read_only()) {
+        GGML_ASSERT(i == 0);
+        return read_only_row;
+    }
+
     const uint32_t cell_idx = i + mem->head;
     const int32_t  src0     = mem->cells[cell_idx].src0;
 

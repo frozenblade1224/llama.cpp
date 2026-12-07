@@ -9,8 +9,16 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
+
+struct llama_draft_solospec_config;
+
+LLAMA_API void llama_model_validate_draft_solospec(const struct llama_model * model, const llama_draft_solospec_config & config);
+LLAMA_API int32_t llama_decode_solospec(struct llama_context * ctx, const struct llama_batch_ext * batch,
+        llama_seq_id seq_id, llama_pos pos, struct llama_adapter_lora * adapter,
+        const std::shared_ptr<const llama_draft_solospec_config> & config);
 
 //
 // llama architecture queries

@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -2150,6 +2151,79 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+int llama_context::decode_solospec(const llama_batch_ext & batch, llama_seq_id seq_id, llama_pos pos,
+        llama_adapter_lora * adapter, const std::shared_ptr<const llama_draft_solospec_config> & config) {
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    if (!memory || (llm_arch_is_hybrid(model.arch) && !hybrid) || !adapter || !config ||
+            cparams.draft_solospec || !cparams.causal_attn || !sampling.samplers.empty() ||
+            (uint32_t) seq_id >= cparams.n_seq_max || pos < 0 ||
+            batch.tokens.empty() || batch.tokens.size() > std::min(cparams.n_batch, cparams.n_ubatch)) {
+        return -1;
+    }
+    llama_memory_i * attn = hybrid ? static_cast<llama_memory_i *>(hybrid->get_mem_attn()) : memory.get();
+    if (attn->seq_pos_max(seq_id) != pos - 1) {
+        return 1;
+    }
+    for (size_t i = 0; i < batch.tokens.size(); ++i) {
+        const auto & token = batch.tokens[i];
+        if (!token.has_embd || token.seq_ids.size() != 1 || *token.seq_ids.begin() != seq_id || token.pos[0] != pos + (int64_t) i) {
+            return -1;
+        }
+    }
+
+    if (solospec_loras.count(adapter) == 0) {
+        if (!solospec_loras.empty()) {
+            synchronize();
+        }
+        solospec_loras.clear();
+        solospec_loras.emplace(adapter, 1.0f);
+        gf_res_prev_active = nullptr;
+    }
+
+    // Allow for the draft's routing graph and scaled dense weights. For FP8, each
+    // projection and its scale entry add up to three conversion nodes and one leaf.
+    const uint32_t shared_nodes = config->shared ? 32 + 8 * (uint32_t) config->reserved.size() : 0;
+    uint32_t routing_nodes = 0;
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        if (model.layers[il].ffn_up_exps) {
+            const auto extra_experts = std::max(0, config->top_k - (int32_t) model.hparams.n_expert_used(il));
+            routing_nodes += shared_nodes + 2 * extra_experts;
+        }
+    }
+    const uint32_t dense_nodes = 2 * static_cast<uint32_t>(adapter->draft_weights.size());
+    solospec_extra_graph_nodes = std::max(solospec_extra_graph_nodes, routing_nodes + dense_nodes);
+
+    // graph_max_nodes() also accounts for the PEFT tensors registered after context initialization.
+    sched_need_reserve |= graph_max_nodes() > gf_res_reserve->get_max_nodes();
+
+    // Apply pending memory updates with the target graph settings.
+    sched_reserve();
+    memory_update(false);
+
+    struct draft_scope {
+        llama_context & ctx;
+        llama_memory_i & attn;
+        llama_seq_id seq_id;
+        llama_pos pos;
+        bool embeddings;
+
+        ~draft_scope() {
+            ctx.cparams.causal_attn = true;
+            ctx.cparams.embeddings = embeddings;
+            ctx.cparams.draft_solospec.reset();
+            if (!attn.seq_rm(seq_id, pos, -1)) {
+                GGML_ABORT("failed to remove temporary SoloSpec KV entries");
+            }
+        }
+    } restore{*this, *attn, seq_id, pos, cparams.embeddings};
+
+    cparams.draft_solospec = config;
+    cparams.causal_attn = false;
+    cparams.embeddings = false;
+
+    return decode(batch);
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2256,17 +2330,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    const bool drafting = cparams.draft_solospec != nullptr;
     sched_reserve();
+    if (!drafting) {
+        // handle any pending shifts/copies
+        memory_update(false);
+    }
 
     bool did_optimize = false;
-
-    // handle any pending shifts/copies
-    memory_update(false);
-
     llama_memory_context_ptr mctx;
+    auto * draft_hybrid = drafting ? dynamic_cast<llama_memory_hybrid *>(memory.get()) : nullptr;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = draft_hybrid ? draft_hybrid->init_draft_batch(*balloc, cparams.n_ubatch) :
+            memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -2283,7 +2360,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
-                    if (!did_optimize) {
+                    if (!drafting && !did_optimize) {
                         did_optimize = true;
 
                         if (memory_update(true)) {
@@ -2392,7 +2469,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
             }
 
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            // The draft scope removes its temporary KV and leaves recurrent metadata untouched.
+            for (int s = 0; !drafting && s < LLAMA_MAX_SEQ; ++s) {
                 if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
                     continue;
                 }
@@ -2958,7 +3036,7 @@ uint32_t llama_context::graph_max_nodes() const {
         res *= 4;
     }
 
-    return res;
+    return res + solospec_extra_graph_nodes;
 }
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
@@ -3101,7 +3179,7 @@ llm_graph_params llama_context::graph_params(
         /*.sched       =*/ sched.get(),
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
-        /*.loras       =*/ loras.get(),
+        /*.loras       =*/ cparams.draft_solospec ? &solospec_loras : loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
@@ -4853,6 +4931,42 @@ struct ggml_cgraph * llama_graph_reserve(
     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
 }
 
+void llama_model_validate_draft_solospec(const llama_model * model, const llama_draft_solospec_config & config) {
+    if (!config.shared && config.top_k == 0) {
+        return;
+    }
+    const auto & hparams = model->hparams;
+    const bool selects_groups = hparams.n_expert_groups > 1 && hparams.n_group_used < hparams.n_expert_groups;
+    bool shared_fallback = false;
+    for (int32_t il = 0; il < (int32_t) hparams.n_layer(); ++il) {
+        const auto & layer = model->layers[il];
+        const auto * up = layer.ffn_up_exps;
+        if (!up || std::find(config.skip_layers.begin(), config.skip_layers.end(), il) != config.skip_layers.end()) {
+            continue;
+        }
+        const int32_t top_k = config.top_k > 0 ? config.top_k : hparams.n_expert_used(il);
+        const int64_t selectable = !config.shared && selects_groups ?
+                (up->ne[2] / hparams.n_expert_groups) * hparams.n_group_used : up->ne[2];
+        if (top_k > selectable) {
+            throw std::invalid_argument("solospec.moe_top_k exceeds the number of experts in a draft layer");
+        }
+        for (const auto & pair : config.reserved) {
+            if (pair.second > top_k) {
+                throw std::invalid_argument("solospec.moe_shared_reserved count exceeds the draft layer's top_k");
+            }
+        }
+        shared_fallback |= config.shared && (selects_groups || !hparams.expert_weights_norm || !layer.ffn_exp_probs_b);
+    }
+    if (shared_fallback) {
+        LLAMA_LOG_WARN("%s: some draft layers do not support shared routing and will use target routing\n", __func__);
+    }
+}
+
+int32_t llama_decode_solospec(llama_context * ctx, const llama_batch_ext * batch, llama_seq_id seq_id, llama_pos pos,
+        llama_adapter_lora * adapter, const std::shared_ptr<const llama_draft_solospec_config> & config) {
+    return ctx->decode_solospec(*batch, seq_id, pos, adapter, config);
+}
+
 // llama adapter API
 
 int32_t llama_set_adapters_lora(
@@ -4862,6 +4976,13 @@ int32_t llama_set_adapters_lora(
             float * scales) {
     if (adapters == nullptr || scales == nullptr) {
         GGML_ASSERT(n_adapters == 0 && "invalid llama_set_adapters_lora call");
+    }
+
+    for (size_t i = 0; i < n_adapters; ++i) {
+        if (scales[i] != 0.0f && adapters[i] && !adapters[i]->draft_weights.empty()) {
+            LLAMA_LOG_ERROR("%s: dense SoloSpec weights require the draft-only adapter path\n", __func__);
+            return -1;
+        }
     }
 
     ctx->set_adapters_lora(adapters, n_adapters, scales);

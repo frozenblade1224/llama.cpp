@@ -65,6 +65,7 @@ struct llama_adapter_lora {
 
     // map tensor name to lora_a_b
     std::unordered_map<std::string, llama_adapter_lora_weight> ab_map;
+    std::unordered_map<std::string, ggml_tensor *> draft_weights;
 
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
@@ -81,6 +82,8 @@ struct llama_adapter_lora {
     ~llama_adapter_lora() = default;
 
     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
+    ggml_tensor * get_draft_weight(const ggml_tensor * w) const;
+    ggml_tensor * get_draft_scale(const ggml_tensor * w) const;
 
     uint32_t get_n_nodes() const {
         return ab_map.size() * 6u; // a, b, scale, add, 2 x mul_mat

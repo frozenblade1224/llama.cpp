@@ -7,9 +7,10 @@ from dataclasses import dataclass
 import logging
 import argparse
 import os
+import re
 import sys
 import json
-from math import prod
+from math import isfinite, prod, sqrt
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence, SupportsIndex, cast
 from transformers import AutoConfig, AutoTokenizer
@@ -279,6 +280,149 @@ def get_base_tensor_name(lora_tensor_name: str) -> str:
     return base_name
 
 
+def load_solospec_metadata(path: Path) -> dict[str, int | str]:
+    if not path.is_file():
+        return {}
+
+    with path.open(encoding="utf-8") as f:
+        options = json.load(f)
+
+    def is_uint32(value, minimum=0):
+        return type(value) is int and minimum <= value <= 2**32 - 1
+
+    def is_float(value):
+        return type(value) in (int, float) and -3.4028234663852886e38 <= value <= 3.4028234663852886e38
+
+    def is_string(value):
+        return isinstance(value, str) and bool(value)
+
+    validators = {
+        "adapter_path": is_string,
+        "mask_token_id": lambda v: v is None or is_uint32(v),
+        "carry_top_k": is_uint32,
+        "moe_routing": lambda v: v in ("per_token", "shared"),
+        "moe_top_k": lambda v: v is None or is_uint32(v, 1),
+        "moe_shared_row_weights": lambda v: v is None or (isinstance(v, list) and v and all(map(is_float, v))),
+        "moe_shared_reserved": lambda v: isinstance(v, list) and all(
+            isinstance(pair, list) and len(pair) == 2 and all(map(is_uint32, pair)) for pair in v
+        ),
+        "moe_shared_weight_power": lambda v: is_float(v) and v > 0,
+        "skip_layers": lambda v: isinstance(v, list) and all(map(is_string, v)),
+        "draft_model": lambda v: v is None or is_string(v),
+    }
+    if not isinstance(options, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    metadata: dict[str, int | str] = {}
+    for key, value in options.items():
+        if key not in validators:
+            raise ValueError(f"Unknown SoloSpec option {key!r} in {path}")
+        if not validators[key](value):
+            raise ValueError(f"Invalid SoloSpec option {key!r} in {path}: {value!r}")
+        if key == "adapter_path" or value is None:
+            continue
+        metadata_key = gguf.Keys.Tokenizer.MASK_ID if key == "mask_token_id" else f"solospec.{key}"
+        if isinstance(value, list) or key == "moe_shared_weight_power":
+            # The adapter metadata API skips arrays and rounds float values.
+            value = json.dumps(value, separators=(",", ":"))
+        metadata[metadata_key] = value
+    return metadata
+
+
+def solospec_lora_scale(config: dict[str, Any], name: str, rank: int) -> float:
+    # PEFT matches patterns against the checkpoint module name before remapping it.
+    module = name.removeprefix("base_model.model.").removesuffix(".lora_B.weight")
+
+    def match(key, default):
+        for pattern, value in (config.get(key) or {}).items():
+            if re.match(rf"(.*\.)?({pattern})$", module):
+                return value
+        return default
+
+    expected_rank = match("rank_pattern", config["r"])
+    if type(expected_rank) is not int or not 1 <= expected_rank <= 512 or rank != expected_rank:
+        raise ValueError(f"SoloSpec adapter rank for {module!r} is {rank}, expected {expected_rank} (1 to 512)")
+    alpha = match("alpha_pattern", config["lora_alpha"])
+    if type(alpha) not in (int, float) or not isfinite(alpha):
+        raise ValueError(f"Invalid SoloSpec lora_alpha for {module!r}: {alpha!r}")
+    return alpha / (sqrt(rank) if config.get("use_rslora") else rank)
+
+
+def convert_solospec_dense(args: argparse.Namespace, directory: Path, base: Path, metadata: dict[str, int | str]) -> None:
+    from safetensors import safe_open
+    from conversion.llama import LlamaModel
+
+    if not metadata:
+        raise ValueError("Dense SoloSpec requires solospec_config.json")
+    hparams = ModelBase.load_hparams(base, False)
+    if get_model_architecture(hparams, ModelType.TEXT) != "NemotronHForCausalLM":
+        raise ValueError("Dense SoloSpec conversion requires a Nemotron H base model")
+    hparams = {**hparams, **hparams.get("text_config", {})}
+    layer_types = hparams["layers_block_type"]
+    arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE if "num_experts_per_tok" in hparams else gguf.MODEL_ARCH.NEMOTRON_H
+    tensor_map = gguf.get_tensor_name_map(arch, len(layer_types))
+    n_head = hparams["num_attention_heads"]
+    n_head_kv = hparams["num_key_value_heads"]
+    head_dim = hparams["head_dim"]
+    qkv_sizes = [n_head * head_dim, n_head_kv * head_dim, n_head_kv * head_dim]
+
+    output_type = "bf16" if args.outtype == "auto" else args.outtype
+    output_dtypes = {"bf16": torch.bfloat16, "f16": torch.float16, "f32": torch.float32}
+    if output_type not in output_dtypes:
+        raise ValueError("Dense SoloSpec output must be bf16, f16, or f32")
+    outfile = args.outfile or (directory / f"solospec-dense-{output_type}.gguf")
+    outfile = Path(str(outfile).replace("{ftype}", output_type.upper()))
+    writer = gguf.GGUFWriter(outfile, gguf.MODEL_ARCH_NAMES[arch],
+                             endianess=gguf.GGUFEndian.BIG if args.bigendian else gguf.GGUFEndian.LITTLE)
+    writer.add_type(gguf.GGUFType.ADAPTER)
+    writer.add_string(gguf.Keys.Adapter.TYPE, "solospec_dense")
+    for key, value in metadata.items():
+        if isinstance(value, int):
+            writer.add_uint32(key, value)
+        else:
+            writer.add_string(key, value)
+
+    names: set[str] = set()
+    with safe_open(directory / "draft_weights.safetensors", framework="pt", device="cpu") as source:
+        for name in source.keys():
+            match = re.fullmatch(r"model\.layers\.(\d+)\.mixer\.(in_proj|out_proj|qkv_proj|o_proj)\.weight", name)
+            if match is None:
+                raise ValueError(f"Unsupported dense SoloSpec tensor {name!r}")
+            layer, projection = int(match[1]), match[2]
+            expected = ("mamba", "linear_attention") if projection in ("in_proj", "out_proj") else ("attention", "full_attention")
+            if layer >= len(layer_types) or layer_types[layer] not in expected:
+                raise ValueError(f"Dense SoloSpec tensor {name!r} does not match its base layer")
+            tensor = source.get_tensor(name)
+            if tensor.ndim != 2 or tensor.dtype not in output_dtypes.values():
+                raise ValueError(f"Expected a 2D floating-point weight for {name!r}")
+            if projection == "qkv_proj":
+                # The R80 artifact packs Q, K and V in that order. The default target conversion keeps them separate.
+                weights = zip(("q_proj", "k_proj", "v_proj"), tensor.split(qkv_sizes, dim=0))
+            else:
+                weights = [(projection, tensor)]
+            for proj, weight in weights:
+                mapped = tensor_map.get_name(f"backbone.layers.{layer}.mixer.{proj}.weight", try_suffixes=(".weight",))
+                if not mapped or mapped in names:
+                    raise ValueError(f"Cannot uniquely map dense SoloSpec tensor {name!r} ({proj})")
+                names.add(mapped)
+                # The draft reads keys from the target GGUF's cache, so use the same Q/K layout.
+                if proj in ("q_proj", "k_proj"):
+                    weight = LlamaModel.permute(weight, n_head, n_head if proj == "q_proj" else n_head_kv)
+                converted = weight.to(output_dtypes[output_type]).contiguous()
+                if output_type == "bf16":
+                    writer.add_tensor(mapped, converted.view(torch.uint16).numpy(), raw_dtype=gguf.GGMLQuantizationType.BF16)
+                else:
+                    writer.add_tensor(mapped, converted.numpy())
+
+        if not names:
+            raise ValueError("Dense SoloSpec checkpoint contains no tensors")
+        logger.info("Dense SoloSpec: %d replacement tensors in %s", len(names), outfile)
+        if not args.dry_run:
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file(progress=True)
+            writer.close()
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert a Hugging Face PEFT LoRA adapter to a GGUF file")
@@ -356,6 +500,16 @@ if __name__ == '__main__':
     base_model_id: str | None = args.base_model_id
     lora_config = dir_lora / "adapter_config.json"
     input_model = dir_lora / "adapter_model.safetensors"
+    solospec_config = dir_lora / "solospec_config.json"
+    is_solospec = solospec_config.is_file()
+    solospec_metadata = load_solospec_metadata(solospec_config)
+    if (dir_lora / "draft_weights.safetensors").is_file():
+        if dir_base_model is None:
+            raise ValueError("Dense SoloSpec conversion requires --base with the local base model config")
+        convert_solospec_dense(args, dir_lora, dir_base_model, solospec_metadata)
+        sys.exit(0)
+    if not lora_config.is_file():
+        raise FileNotFoundError(f"PEFT adapter configuration not found: {lora_config}")
 
     if args.outfile is not None:
         fname_out = args.outfile
@@ -375,6 +529,18 @@ if __name__ == '__main__':
     # load LoRA config
     with open(lora_config, "r") as f:
         lparams: dict[str, Any] = json.load(f)
+    if is_solospec:
+        for key in (
+            "modules_to_save", "use_dora", "lora_bias", "alora_invocation_tokens", "invocation_string",
+            "layer_replication", "use_bdlora", "use_qalora",
+        ):
+            if lparams.get(key):
+                raise ValueError(f"SoloSpec adapter does not support PEFT option {key!r}")
+        if lparams.get("bias", "none") != "none":
+            raise ValueError("SoloSpec adapter does not support bias")
+        init = lparams.get("init_lora_weights")
+        if isinstance(init, str) and init.lower() not in ("gaussian", "eva", "orthogonal", "mica", "lora_ga"):
+            raise ValueError(f"SoloSpec adapter does not support init_lora_weights={init!r}")
 
     # load base model
     if base_model_id is not None:
@@ -422,6 +588,16 @@ if __name__ == '__main__':
             def set_vocab(self):
                 pass
 
+            def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+                if is_solospec:
+                    # Use the base model config for name and shape conversion, but only export LoRA tensors.
+                    return {}
+                return super().index_tensors(remote_hf_model_id=remote_hf_model_id)
+
+            def _prepare_checkpoint_tensors(self):
+                if not is_solospec:
+                    super()._prepare_checkpoint_tensors()
+
             def set_type(self):
                 self.gguf_writer.add_type(gguf.GGUFType.ADAPTER)
                 self.gguf_writer.add_string(gguf.Keys.Adapter.TYPE, "lora")
@@ -429,6 +605,11 @@ if __name__ == '__main__':
             def set_gguf_parameters(self):
                 logger.debug("GGUF KV: %s = %d", gguf.Keys.Adapter.LORA_ALPHA, self.lora_alpha)
                 self.gguf_writer.add_float32(gguf.Keys.Adapter.LORA_ALPHA, self.lora_alpha)
+                for key, value in solospec_metadata.items():
+                    if isinstance(value, int):
+                        self.gguf_writer.add_uint32(key, value)
+                    else:
+                        self.gguf_writer.add_string(key, value)
                 alora_invocation_tokens = lparams.get("alora_invocation_tokens")
                 invocation_string = lparams.get("invocation_string")
                 if invocation_string and not alora_invocation_tokens:
@@ -476,6 +657,8 @@ if __name__ == '__main__':
                     if not is_lora_a and not is_lora_b:
                         if ".base_layer.weight" in name:
                             continue
+                        if is_solospec:
+                            raise ValueError(f"SoloSpec adapter tensor {name!r} is not a LoRA tensor")
                         # mergekit-extract-lora add these layernorm to the adapter, we need to keep them
                         if "_layernorm" in name or ".norm" in name:
                             yield (base_name, tensor)
@@ -485,6 +668,13 @@ if __name__ == '__main__':
                             logger.error("Embeddings is present in the adapter. This can be due to new tokens added during fine tuning")
                             logger.error("Please refer to https://github.com/ggml-org/llama.cpp/pull/9948")
                         sys.exit(1)
+
+                    if is_solospec and is_lora_b:
+                        if not name.endswith(".lora_B.weight"):
+                            raise ValueError(f"SoloSpec adapter tensor {name!r} does not adapt a linear layer")
+                        scale = solospec_lora_scale(lparams, name, tensor.shape[-1])
+                        if scale != 1:
+                            tensor = tensor.to(torch.float32) * scale
 
                     if base_name in tensor_map:
                         if is_lora_a:
@@ -529,7 +719,8 @@ if __name__ == '__main__':
                     yield (dest_name + ".lora_a", lora_a)
                     yield (dest_name + ".lora_b", lora_b)
 
-        alpha: float = lparams["lora_alpha"]
+        # A zero GGUF alpha applies the adapter as-is; SoloSpec folds PEFT scaling into B.
+        alpha: float = 0.0 if is_solospec else lparams["lora_alpha"]
 
         model_instance = LoraModel(
             dir_base_model,
