@@ -667,6 +667,9 @@ enum llm_tensor {
     LLM_TENSOR_LAUREL_R,             // gemma3n
     LLM_TENSOR_LAUREL_POST_NORM,     // gemma3n
     LLM_TENSOR_SSM_IN,
+    LLM_TENSOR_SSM_IN_Z,
+    LLM_TENSOR_SSM_IN_X_DOWN,
+    LLM_TENSOR_SSM_IN_X_UP,
     LLM_TENSOR_SSM_CONV1D,
     LLM_TENSOR_SSM_X,
     LLM_TENSOR_SSM_DT,
@@ -678,6 +681,8 @@ enum llm_tensor {
     LLM_TENSOR_SSM_D,
     LLM_TENSOR_SSM_NORM,
     LLM_TENSOR_SSM_OUT,
+    LLM_TENSOR_SSM_OUT_DOWN,
+    LLM_TENSOR_SSM_OUT_UP,
     LLM_TENSOR_SSM_BETA_ALPHA,      // qwen3next
     LLM_TENSOR_SSM_ALPHA,           // qwen3.5
     // Kimi Linear KDA (using SSM_ prefix for consistency)

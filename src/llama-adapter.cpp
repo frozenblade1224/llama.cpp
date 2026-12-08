@@ -149,16 +149,16 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     return nullptr;
 }
 
-ggml_tensor * llama_adapter_lora::get_draft_weight(const ggml_tensor * w) const {
+ggml_tensor * llama_adapter_lora::get_draft_weight(const char * name) const {
     if (draft_weights.empty()) {
         return nullptr;
     }
-    const auto it = draft_weights.find(w->name);
+    const auto it = draft_weights.find(name);
     return it == draft_weights.end() ? nullptr : it->second;
 }
 
-ggml_tensor * llama_adapter_lora::get_draft_scale(const ggml_tensor * w) const {
-    const auto it = draft_weights.find(std::string(w->name) + ".scale");
+ggml_tensor * llama_adapter_lora::get_draft_scale(const char * name) const {
+    const auto it = draft_weights.find(std::string(name) + ".scale");
     return it == draft_weights.end() ? nullptr : it->second;
 }
 
@@ -373,26 +373,47 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tensors;
     if (dense) {
         static constexpr char scale_suffix[] = ".scale";
+        const LLM_TN tn(model.arch);
         for (auto * src = ggml_get_first_tensor(ctx.get()); src; src = ggml_get_next_tensor(ctx.get(), src)) {
             const std::string name(src->name);
             if (scaled_weights && name.size() > sizeof(scale_suffix) - 1 &&
                     name.compare(name.size() - (sizeof(scale_suffix) - 1), sizeof(scale_suffix) - 1, scale_suffix) == 0) {
                 continue;
             }
-            const auto * model_tensor = get_model_tensor(name);
-            bool mixer = false;
+            const auto * model_tensor = model.get_tensor(name.c_str());
+            int64_t n_in = 0;
+            int64_t n_out = 0;
             for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
                 const auto & layer = model.layers[il];
-                if (model_tensor == layer.ssm_in || model_tensor == layer.ssm_out || model_tensor == layer.wqkv ||
-                        model_tensor == layer.wq || model_tensor == layer.wk || model_tensor == layer.wv || model_tensor == layer.wo) {
-                    mixer = true;
+                if (layer.ssm_in_z && name == tn(LLM_TENSOR_SSM_IN, "weight", il)) {
+                    model_tensor = layer.ssm_in_x_up;
+                    n_in = layer.ssm_in_z->ne[0];
+                    n_out = layer.ssm_in_z->ne[1] + layer.ssm_in_x_up->ne[1] +
+                            layer.ssm_in_x_down->ne[1] - layer.ssm_in_x_up->ne[0];
+                    break;
+                }
+                if (layer.ssm_out_down && name == tn(LLM_TENSOR_SSM_OUT, "weight", il)) {
+                    model_tensor = layer.ssm_out_up;
+                    n_in = layer.ssm_out_down->ne[0];
+                    n_out = layer.ssm_out_up->ne[1];
+                    break;
+                }
+                if (model_tensor && (model_tensor == layer.ssm_in || model_tensor == layer.ssm_out ||
+                        model_tensor == layer.wqkv || model_tensor == layer.wq || model_tensor == layer.wk ||
+                        model_tensor == layer.wv || model_tensor == layer.wo)) {
+                    n_in = model_tensor->ne[0];
+                    n_out = model_tensor->ne[1];
+                    if (model_tensor == layer.ssm_in && layer.ssm_in_x_up) {
+                        n_out += layer.ssm_in_x_up->ne[1];
+                    }
                     break;
                 }
             }
             const bool valid_type = scaled_weights ?
                 (src->type == GGML_TYPE_F8_E4M3 || (allow_nvfp4 && src->type == GGML_TYPE_NVFP4)) :
                 (src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_BF16);
-            if (!mixer || !ggml_is_matrix(src) || !ggml_are_same_shape(src, model_tensor) || !valid_type) {
+            if (!model_tensor || !model_tensor->buffer || !ggml_is_matrix(src) ||
+                    src->ne[0] != n_in || src->ne[1] != n_out || !valid_type) {
                 throw std::runtime_error("dense SoloSpec tensor '" + name + "' must match a supported base mixer projection");
             }
 

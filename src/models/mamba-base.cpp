@@ -178,6 +178,18 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     GGML_ASSERT(d_inner % n_head  == 0);
     GGML_ASSERT(d_inner % n_group == 0);
 
+    const auto & layer = model.layers[il];
+    const auto round_rank_to_bf16 = [&](ggml_tensor * reduced) {
+        // Preserve the BF16 rank bottleneck while passing F32 activations to the quantized matmul.
+        return ggml_cast(ctx0, ggml_cast(ctx0, reduced, GGML_TYPE_BF16), GGML_TYPE_F32);
+    };
+    const auto build_factorized_mm = [&](ggml_tensor * down, ggml_tensor * down_scale,
+                                        ggml_tensor * up,   ggml_tensor * up_scale,
+                                        ggml_tensor * input) {
+        ggml_tensor * reduced = build_lora_mm(down, input, down_scale);
+        return build_lora_mm(up, round_rank_to_bf16(reduced), up_scale);
+    };
+
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
     const int64_t state_slots = ssm_states_all->ne[1];
@@ -191,17 +203,47 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     // Keep the projection 2D: with a {n_embd, 1, n_seqs} batch the CUDA backend
     // dispatches a column-batched GEMV for what is a large dense GEMM.
     // {n_embd, d_in_proj} @ {n_embd, n_tokens} => {d_in_proj, n_tokens}
-    ggml_tensor * zxBCdt = build_lora_mm(model.layers[il].ssm_in, cur, model.layers[il].ssm_in_s);
-    // {d_in_proj, n_tokens} => {d_in_proj, n_seq_tokens, n_seqs}
-    zxBCdt = ggml_reshape_3d(ctx0, zxBCdt, zxBCdt->ne[0], n_seq_tokens, n_seqs);
+    ggml_tensor * projection = nullptr;
+    ggml_tensor * z_proj = nullptr;
+    ggml_tensor * x_proj = nullptr;
+    int64_t xBC_offset = d_inner;
+    if (layer.ssm_in_x_down) {
+        const auto in_name = LLM_TN(model.arch)(LLM_TENSOR_SSM_IN, "weight", il).str();
+        projection = build_draft_mm(in_name.c_str(), cur);
+        if (!projection) {
+            if (layer.ssm_in_z) {
+                z_proj = build_lora_mm(layer.ssm_in_z, cur);
+                // The shared reduction writes [X rank, B, C, dt] and uses one NVFP4 scale.
+                projection = build_lora_mm(layer.ssm_in_x_down, cur, layer.ssm_in_x_down_s);
+                const int64_t rank = layer.ssm_in_x_up->ne[0];
+                ggml_tensor * reduced = ggml_view_2d(ctx0, projection, rank, ubatch.n_tokens, projection->nb[1], 0);
+                x_proj = build_lora_mm(layer.ssm_in_x_up, round_rank_to_bf16(reduced), layer.ssm_in_x_up_s);
+                xBC_offset = rank;
+            } else {
+                x_proj = build_factorized_mm(layer.ssm_in_x_down, layer.ssm_in_x_down_s,
+                                             layer.ssm_in_x_up,   layer.ssm_in_x_up_s, cur);
+            }
+        }
+    }
+    if (!projection) {
+        projection = build_lora_mm(layer.ssm_in, cur, layer.ssm_in_s);
+    }
+    projection = ggml_reshape_3d(ctx0, projection, projection->ne[0], n_seq_tokens, n_seqs);
 
-    // split the above in three
-    ggml_tensor * z   = ggml_view_4d(ctx0, zxBCdt, head_dim, n_head, n_seq_tokens, n_seqs, head_dim * zxBCdt->nb[0],
-                                     zxBCdt->nb[1], zxBCdt->nb[2], 0);
-    ggml_tensor * xBC = ggml_view_3d(ctx0, zxBCdt, d_inner + 2 * n_group * d_state, n_seq_tokens, n_seqs, zxBCdt->nb[1],
-                                     zxBCdt->nb[2], d_inner * ggml_element_size(zxBCdt));
-    ggml_tensor * dt  = ggml_view_3d(ctx0, zxBCdt, n_head, n_seq_tokens, n_seqs, zxBCdt->nb[1], zxBCdt->nb[2],
-                                     (2 * d_inner + 2 * n_group * d_state) * ggml_element_size(zxBCdt));
+    // Only convolution needs the gathered X, B and C rows.
+    const int64_t d_xBC = (x_proj ? 0 : d_inner) + 2 * n_group * d_state;
+    const size_t proj_elem_size = ggml_element_size(projection);
+    ggml_tensor * z_src = z_proj ? ggml_reshape_3d(ctx0, z_proj, d_inner, n_seq_tokens, n_seqs) : projection;
+    ggml_tensor * z   = ggml_view_4d(ctx0, z_src, head_dim, n_head, n_seq_tokens, n_seqs,
+                                     head_dim * z_src->nb[0], z_src->nb[1], z_src->nb[2], 0);
+    ggml_tensor * xBC = ggml_view_3d(ctx0, projection, d_xBC, n_seq_tokens, n_seqs, projection->nb[1],
+                                     projection->nb[2], xBC_offset * proj_elem_size);
+    ggml_tensor * dt  = ggml_view_3d(ctx0, projection, n_head, n_seq_tokens, n_seqs, projection->nb[1],
+                                     projection->nb[2], (xBC_offset + d_xBC) * proj_elem_size);
+    if (x_proj) {
+        x_proj = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
+        xBC = ggml_concat(ctx0, x_proj, xBC, 0);
+    }
 
     // conv
     {
@@ -295,7 +337,16 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         y = ggml_reshape_2d(ctx0, y, d_inner, n_seq_tokens * n_seqs);
 
         // {d_inner, n_embd} @ {d_inner, n_tokens} => {n_embd, n_tokens}
-        cur = build_lora_mm(model.layers[il].ssm_out, y, model.layers[il].ssm_out_s);
+        if (layer.ssm_out_down) {
+            const auto out_name = LLM_TN(model.arch)(LLM_TENSOR_SSM_OUT, "weight", il).str();
+            cur = build_draft_mm(out_name.c_str(), y);
+            if (!cur) {
+                cur = build_factorized_mm(layer.ssm_out_down, layer.ssm_out_down_s,
+                                          layer.ssm_out_up,   layer.ssm_out_up_s, y);
+            }
+        } else {
+            cur = build_lora_mm(layer.ssm_out, y, layer.ssm_out_s);
+        }
     }
 
     cb(cur, "mamba_out", il);

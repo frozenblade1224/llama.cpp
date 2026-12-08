@@ -60,11 +60,16 @@ void llama_model_nemotron_h::load_arch_tensors(llama_model_loader & ml) {
     const int64_t d_state    = hparams.ssm_d_state;
     const int64_t n_ssm_head = hparams.ssm_dt_rank;
     const int64_t n_group    = hparams.ssm_n_group;
-    const int64_t d_in_proj  = 2*d_inner + 2*n_group*d_state + n_ssm_head;
+    const int64_t d_bc_dt    = 2*n_group*d_state + n_ssm_head;
+    const int64_t d_in_proj  = 2*d_inner + d_bc_dt;
     const int64_t moe_n_embd = hparams.moe_latent_size > 0 ? hparams.moe_latent_size : n_embd;
 
     // embeddings
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+    tok_embd_s = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "scale"), {1}, TENSOR_NOT_REQUIRED);
+    if (tok_embd_s && tok_embd_s->type != GGML_TYPE_F32) {
+        throw std::runtime_error("Nemotron token embedding scale must be F32");
+    }
 
     // output
     {
@@ -84,7 +89,59 @@ void llama_model_nemotron_h::load_arch_tensors(llama_model_loader & ml) {
 
         if (hparams.is_recr(i)) {
             // ssm layers
-            layer.ssm_in = create_tensor(tn(LLM_TENSOR_SSM_IN, "weight", i), {n_embd, d_in_proj}, trunk_flags);
+            const auto get_weight_meta = [&](llm_tensor tensor) {
+                return ml.get_tensor_meta(tn(tensor, "weight", i).str().c_str());
+            };
+            const auto * in_z      = get_weight_meta(LLM_TENSOR_SSM_IN_Z);
+            const auto * in_x_down = get_weight_meta(LLM_TENSOR_SSM_IN_X_DOWN);
+            const auto * in_x_up   = get_weight_meta(LLM_TENSOR_SSM_IN_X_UP);
+            const auto * out_down  = get_weight_meta(LLM_TENSOR_SSM_OUT_DOWN);
+            const auto * out_up    = get_weight_meta(LLM_TENSOR_SSM_OUT_UP);
+            if (in_z || in_x_down || in_x_up || out_down || out_up) {
+                if (!in_x_down || !in_x_up || !out_down || !out_up || get_weight_meta(LLM_TENSOR_SSM_OUT)) {
+                    throw std::runtime_error(format("Incomplete or conflicting low-rank Mamba projections in layer %d", i));
+                }
+                const int64_t rank_in  = in_x_down->ne[1] - (in_z ? d_bc_dt : 0);
+                const int64_t rank_out = out_down->ne[1];
+                if (rank_in <= 0 || rank_in % 128 != 0 || rank_out <= 0 || rank_out % 128 != 0 ||
+                        in_x_down->type != GGML_TYPE_NVFP4 || in_x_up->type != GGML_TYPE_NVFP4 ||
+                        out_down->type != GGML_TYPE_NVFP4 || out_up->type != GGML_TYPE_NVFP4) {
+                    throw std::runtime_error(format("Invalid low-rank Mamba projection type or rank in layer %d", i));
+                }
+
+                if (in_z) {
+                    if (in_z->type != GGML_TYPE_NRV2 || n_embd % 512 != 0 || get_weight_meta(LLM_TENSOR_SSM_IN)) {
+                        throw std::runtime_error(format("Invalid or conflicting NRV2 Mamba Z projection in layer %d", i));
+                    }
+                    layer.ssm_in_z = create_tensor(tn(LLM_TENSOR_SSM_IN_Z, "weight", i), {n_embd, d_inner}, trunk_flags);
+                } else {
+                    // The compact BF16 input projection contains Z followed by B, C and dt.
+                    layer.ssm_in = create_tensor(tn(LLM_TENSOR_SSM_IN, "weight", i), {n_embd, d_inner + d_bc_dt}, trunk_flags);
+                    if (layer.ssm_in && layer.ssm_in->type != GGML_TYPE_BF16) {
+                        throw std::runtime_error(format("Compact Mamba input projection must be BF16 in layer %d", i));
+                    }
+                }
+                // The NRV2 layout packs B, C and dt after the X reduction rows at the same scale.
+                layer.ssm_in_x_down = create_tensor(tn(LLM_TENSOR_SSM_IN_X_DOWN, "weight", i), {n_embd, in_x_down->ne[1]}, trunk_flags);
+                layer.ssm_in_x_up   = create_tensor(tn(LLM_TENSOR_SSM_IN_X_UP,   "weight", i), {rank_in, d_inner}, trunk_flags);
+                layer.ssm_out_down  = create_tensor(tn(LLM_TENSOR_SSM_OUT_DOWN,  "weight", i), {d_inner, rank_out}, trunk_flags);
+                layer.ssm_out_up    = create_tensor(tn(LLM_TENSOR_SSM_OUT_UP,    "weight", i), {rank_out, n_embd}, trunk_flags);
+
+                const auto make_scale = [&](llm_tensor tensor) {
+                    auto * scale = create_tensor(tn(tensor, "scale", i), {1}, trunk_flags);
+                    if (scale && scale->type != GGML_TYPE_F32) {
+                        throw std::runtime_error(format("Low-rank Mamba projection scale must be F32 in layer %d", i));
+                    }
+                    return scale;
+                };
+                layer.ssm_in_x_down_s = make_scale(LLM_TENSOR_SSM_IN_X_DOWN);
+                layer.ssm_in_x_up_s   = make_scale(LLM_TENSOR_SSM_IN_X_UP);
+                layer.ssm_out_down_s  = make_scale(LLM_TENSOR_SSM_OUT_DOWN);
+                layer.ssm_out_up_s    = make_scale(LLM_TENSOR_SSM_OUT_UP);
+            } else {
+                layer.ssm_in  = create_tensor(tn(LLM_TENSOR_SSM_IN,  "weight", i), {n_embd, d_in_proj}, trunk_flags);
+                layer.ssm_out = create_tensor(tn(LLM_TENSOR_SSM_OUT, "weight", i), {d_inner, n_embd}, trunk_flags);
+            }
 
             layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", i), {d_conv, d_inner + 2*n_group*d_state}, trunk_flags);
             layer.ssm_conv1d_b = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "bias", i), {d_inner + 2*n_group*d_state}, TENSOR_NOT_REQUIRED);
@@ -97,8 +154,6 @@ void llama_model_nemotron_h::load_arch_tensors(llama_model_loader & ml) {
 
             layer.ssm_norm = create_tensor(tn(LLM_TENSOR_SSM_NORM, "weight", i), {d_inner / n_group, n_group}, trunk_flags);
 
-            // out_proj
-            layer.ssm_out = create_tensor(tn(LLM_TENSOR_SSM_OUT, "weight", i), {d_inner, n_embd}, trunk_flags);
         } else if (hparams.n_ff(i) == 0) {
             // attention layers (with optional bias)
             const int64_t n_head_i = hparams.n_head(i);
@@ -207,7 +262,7 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = build_inp_embd(model.tok_embd, model.tok_embd_scale);
     ggml_build_forward_expand(gf, inpL);
 
     auto * inp = build_inp_mem_hybrid();

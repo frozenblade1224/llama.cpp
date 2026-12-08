@@ -1180,6 +1180,9 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // Apply a dense SoloSpec replacement for the logical projection, if present.
+    ggml_tensor * build_draft_mm(const char * name, ggml_tensor * cur) const;
+
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,

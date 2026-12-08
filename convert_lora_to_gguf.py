@@ -354,11 +354,16 @@ def convert_solospec_dense(args: argparse.Namespace, directory: Path, base: Path
     if not metadata:
         raise ValueError("Dense SoloSpec requires solospec_config.json")
     hparams = ModelBase.load_hparams(base, False)
-    if get_model_architecture(hparams, ModelType.TEXT) != "NemotronHForCausalLM":
-        raise ValueError("Dense SoloSpec conversion requires a Nemotron H base model")
+    base_arch = get_model_architecture(hparams, ModelType.TEXT)
     hparams = {**hparams, **hparams.get("text_config", {})}
-    layer_types = hparams["layers_block_type"]
-    arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE if "num_experts_per_tok" in hparams else gguf.MODEL_ARCH.NEMOTRON_H
+    if base_arch == "NemotronHPuzzleForCausalLM":
+        layer_types = [block["block_type"] for block in hparams["block_configs"]]
+        arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE
+    elif base_arch == "NemotronHForCausalLM":
+        layer_types = hparams["layers_block_type"]
+        arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE if "num_experts_per_tok" in hparams else gguf.MODEL_ARCH.NEMOTRON_H
+    else:
+        raise ValueError("Dense SoloSpec conversion requires a Nemotron H base model")
     tensor_map = gguf.get_tensor_name_map(arch, len(layer_types))
     n_head = hparams["num_attention_heads"]
     n_head_kv = hparams["num_key_value_heads"]
@@ -395,7 +400,7 @@ def convert_solospec_dense(args: argparse.Namespace, directory: Path, base: Path
             if tensor.ndim != 2 or tensor.dtype not in output_dtypes.values():
                 raise ValueError(f"Expected a 2D floating-point weight for {name!r}")
             if projection == "qkv_proj":
-                # The R80 artifact packs Q, K and V in that order. The default target conversion keeps them separate.
+                # The dense drafter packs Q, K and V in that order. The target conversion keeps them separate.
                 weights = zip(("q_proj", "k_proj", "v_proj"), tensor.split(qkv_sizes, dim=0))
             else:
                 weights = [(projection, tensor)]

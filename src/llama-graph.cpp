@@ -1809,32 +1809,42 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
     return rp.n_rot > 0 && rp.n_offs > 0 ? ggml_rope_set_offset(res, rp.n_offs) : res;
 }
 
+ggml_tensor * llm_graph_context::build_draft_mm(const char * name, ggml_tensor * cur) const {
+    if (!cparams.draft_solospec) {
+        return nullptr;
+    }
+    for (const auto & lora : *loras) {
+        auto * draft_weight = lora.first->get_draft_weight(name);
+        if (!draft_weight) {
+            continue;
+        }
+        if (draft_weight->type == GGML_TYPE_F8_E4M3) {
+            auto * scale = lora.first->get_draft_scale(name);
+            GGML_ASSERT(scale);
+            // Round the scaled draft weights to BF16 before the matmul.
+            draft_weight = ggml_cast(ctx0, draft_weight, GGML_TYPE_F32);
+            draft_weight = ggml_mul(ctx0, draft_weight, scale);
+            draft_weight = ggml_cast(ctx0, draft_weight, GGML_TYPE_BF16);
+        }
+        auto * res = ggml_mul_mat(ctx0, draft_weight, cur);
+        prec_policy.apply(res);
+        if (draft_weight->type == GGML_TYPE_NVFP4) {
+            auto * scale = lora.first->get_draft_scale(name);
+            GGML_ASSERT(scale);
+            ggml_prec_set_acc(res, GGML_PREC_BF16);
+            return ggml_mul(ctx0, res, scale);
+        }
+        return res;
+    }
+    return nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
-    if (cparams.draft_solospec) {
-        for (const auto & lora : *loras) {
-            if (auto * draft_weight = lora.first->get_draft_weight(w)) {
-                if (draft_weight->type == GGML_TYPE_F8_E4M3) {
-                    auto * scale = lora.first->get_draft_scale(w);
-                    GGML_ASSERT(scale);
-                    // Round the scaled draft weights to BF16 before the matmul.
-                    draft_weight = ggml_cast(ctx0, draft_weight, GGML_TYPE_F32);
-                    draft_weight = ggml_mul(ctx0, draft_weight, scale);
-                    draft_weight = ggml_cast(ctx0, draft_weight, GGML_TYPE_BF16);
-                }
-                auto * res = ggml_mul_mat(ctx0, draft_weight, cur);
-                prec_policy.apply(res);
-                if (draft_weight->type == GGML_TYPE_NVFP4) {
-                    auto * scale = lora.first->get_draft_scale(w);
-                    GGML_ASSERT(scale);
-                    ggml_prec_set_acc(res, GGML_PREC_BF16);
-                    return ggml_mul(ctx0, res, scale);
-                }
-                return res;
-            }
-        }
+    if (auto * draft = build_draft_mm(w->name, cur)) {
+        return draft;
     }
 
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`

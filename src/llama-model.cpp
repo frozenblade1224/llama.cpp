@@ -2191,6 +2191,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (tok_embd_s) {
+        ggml_backend_tensor_get(tok_embd_s, &tok_embd_scale, 0, sizeof(tok_embd_scale));
+    }
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
@@ -4253,7 +4256,13 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
         if (tokens[i] < 0 || tokens[i] >= tensor->ne[1]) {
             return 0;
         }
-        llama_tensor_rows_to_f32(tensor, tokens[i], 1, out + (size_t) i * tensor->ne[0]);
+        float * row = out + (size_t) i * tensor->ne[0];
+        llama_tensor_rows_to_f32(tensor, tokens[i], 1, row);
+        if (model->tok_embd_scale != 1.0f) {
+            for (int64_t j = 0; j < tensor->ne[0]; ++j) {
+                row[j] *= model->tok_embd_scale;
+            }
+        }
     }
 
     return n_tokens * (uint32_t) tensor->ne[0];

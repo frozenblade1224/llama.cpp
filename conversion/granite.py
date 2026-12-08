@@ -559,7 +559,8 @@ class GraniteHybridModel(Mamba2Model, GraniteMoeModel):
 
         ## Validation ##
         d_head = self.find_hparam(["d_head"], optional=True) or 64
-        assert self.hparams.get("hidden_act") in [None, "silu"], "Only SILU activation supported"
+        mamba_act = self.hparams.get("mamba_hidden_act", self.hparams.get("hidden_act"))
+        assert mamba_act in [None, "silu"], "Only SILU activation supported for the SSM mixer"
         assert self.d_inner % d_head == 0, f"SSM inner size {self.d_inner} not a multiple of head dim {d_head}"
 
     def set_vocab(self):

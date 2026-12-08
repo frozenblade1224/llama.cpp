@@ -835,6 +835,20 @@ class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
         return values.astype(np.float32, copy=False)
 
 
+class NRV2(__Quant, qtype=GGMLQuantizationType.NRV2):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        # Four G128 scale bytes followed by four groups of 16 little-endian seeds.
+        scales = F8_E4M3.dequantize_blocks(blocks[:, :4]).reshape(-1, 4, 1)
+        words = blocks[:, 4:].view("<u2").astype(np.uint32).reshape(-1, 4, 16)
+        words *= np.uint32(1664525)
+        words += np.uint32(1013904223)
+        shifts = np.arange(0, 32, 4, dtype=np.uint32)
+        codes = ((words[..., None] >> shifts) & 15).reshape(-1, 4, 128)
+        e2m1 = np.array(NVFP4.kvalues, dtype=np.float32) * np.float32(0.5)
+        return (e2m1[codes] * scales).reshape(-1, 512)
+
+
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
     ksigns: bytes = (
         b"\x00\x81\x82\x03\x84\x05\x06\x87\x88\x09\x0a\x8b\x0c\x8d\x8e\x0f"

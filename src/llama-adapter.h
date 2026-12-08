@@ -82,8 +82,8 @@ struct llama_adapter_lora {
     ~llama_adapter_lora() = default;
 
     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
-    ggml_tensor * get_draft_weight(const ggml_tensor * w) const;
-    ggml_tensor * get_draft_scale(const ggml_tensor * w) const;
+    ggml_tensor * get_draft_weight(const char * name) const;
+    ggml_tensor * get_draft_scale(const char * name) const;
 
     uint32_t get_n_nodes() const {
         return ab_map.size() * 6u; // a, b, scale, add, 2 x mul_mat

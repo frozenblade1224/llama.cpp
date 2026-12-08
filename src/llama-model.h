@@ -443,6 +443,11 @@ struct llama_layer {
     struct ggml_tensor * ssm_x   = nullptr;
     struct ggml_tensor * ssm_dt  = nullptr;
     struct ggml_tensor * ssm_out = nullptr;
+    struct ggml_tensor * ssm_in_z      = nullptr;
+    struct ggml_tensor * ssm_in_x_down = nullptr;
+    struct ggml_tensor * ssm_in_x_up   = nullptr;
+    struct ggml_tensor * ssm_out_down  = nullptr;
+    struct ggml_tensor * ssm_out_up    = nullptr;
 
     // mamba
     struct ggml_tensor * ssm_conv1d = nullptr;
@@ -527,6 +532,10 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_shexp_s = nullptr;
     struct ggml_tensor * ssm_in_s    = nullptr;
     struct ggml_tensor * ssm_out_s   = nullptr;
+    struct ggml_tensor * ssm_in_x_down_s = nullptr;
+    struct ggml_tensor * ssm_in_x_up_s   = nullptr;
+    struct ggml_tensor * ssm_out_down_s  = nullptr;
+    struct ggml_tensor * ssm_out_up_s    = nullptr;
     struct ggml_tensor * ssm_alpha_s = nullptr;
     struct ggml_tensor * ssm_beta_s  = nullptr;
 
@@ -829,6 +838,8 @@ struct llama_model {
     std::vector<int32_t> engram_token_map;
 
     struct ggml_tensor * tok_embd   = nullptr;
+    struct ggml_tensor * tok_embd_s = nullptr;
+    float tok_embd_scale            = 1.0f;
     struct ggml_tensor * type_embd  = nullptr;
     struct ggml_tensor * pos_embd   = nullptr;
     struct ggml_tensor * tok_norm   = nullptr;

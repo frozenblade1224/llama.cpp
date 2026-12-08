@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Callable, Iterable, Sequence, TYPE_CHECKING
 
@@ -10,7 +11,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from torch import Tensor
 
-from .base import MmprojModel, ModelBase, ModelType, TextModel, get_model_architecture, gguf, logger
+from .base import LazyTorchTensor, MmprojModel, ModelBase, ModelType, TextModel, get_model_architecture, gguf, logger
 
 from .granite import GraniteHybridModel
 from .qwen import DFlashModel
@@ -775,9 +776,12 @@ class NemotronHPuzzleModel(NemotronHModel):
 
     def __init__(self, dir_model: "Path", *args, **kwargs):
         hparams = dict(kwargs.pop("hparams", None) or ModelBase.load_hparams(dir_model, self.is_mistral_format))
+        hparams.update(hparams.pop("text_config", {}))
 
         self.block_configs: list[dict] = hparams["block_configs"]
         self.n_layer_trunk = len(self.block_configs)
+        if "n_routed_experts" not in hparams:
+            hparams["n_routed_experts"] = max(bc.get("n_routed_experts", 0) for bc in self.block_configs)
 
         # block_configs carries the per-block MoE shape, and is the authority on the
         # block pattern too: the layers_block_type the HF config wrapper computes is
@@ -799,6 +803,72 @@ class NemotronHPuzzleModel(NemotronHModel):
         # config carries num_nextn_predict_layers; Puzzle's config does, but its
         # head has a different layout and no inference path, so stay opted out.
         self._mtp_bid = None
+
+    def _prepare_checkpoint_tensors(self):
+        if (self.dir_model / "nrv2-manifest.json").is_file() or (self.dir_model / "lowrank").is_dir():
+            from .bolt import BoltSidecars
+
+            if self.gguf_writer.endianess != gguf.GGUFEndian.LITTLE:
+                raise ValueError("Packed Bolt weights require little-endian GGUF")
+            sidecars = BoltSidecars(self.dir_model)
+            inputs = sidecars.replace_tensors(self.model_tensors, keep_lowrank=True)
+            for name, weights, qtype in sidecars.iter_mamba_tensors(inputs):
+                self.gguf_writer.add_tensor(name, weights, raw_dtype=qtype)
+                if qtype == gguf.GGMLQuantizationType.NVFP4:
+                    self._prec_a4[name] = False
+            for name, weights in sidecars.iter_nvfp4():
+                logger.info(f"Repacked {name} from NRV2 to NVFP4")
+                self.gguf_writer.add_tensor(name, weights, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+
+        quant_config_path = self.dir_model / "hf_quant_config.json"
+        if quant_config_path.is_file():
+            with quant_config_path.open(encoding="utf-8") as f:
+                quant_config = json.load(f).get("quantization") or {}
+            self._prepare_ggml_packed_weights(quant_config.get("quantized_layers", {}))
+        super()._prepare_checkpoint_tensors()
+
+    def _prepare_ggml_packed_weights(self, quantized_layers: dict[str, dict]) -> None:
+        packed: dict[str, tuple[np.ndarray, gguf.GGMLQuantizationType, set[int]]] = {}
+        for source_name, config in quantized_layers.items():
+            if config.get("packing") != "ggml":
+                continue
+            name = self._source_tensor_names.get(source_name + ".weight")
+            if name not in self.model_tensors:
+                continue
+            if self.gguf_writer.endianess != gguf.GGUFEndian.LITTLE:
+                raise ValueError("GGML packed weights require little-endian GGUF")
+            quant = gguf.GGMLQuantizationType[config["quant_algo"]]
+            data = LazyTorchTensor.to_eager(self.model_tensors.pop(name)())
+            values_per_block, bytes_per_block = gguf.GGML_QUANT_SIZES[quant]
+            if (data.dtype != torch.uint8 or data.ndim != 3 or data.shape[-1] != bytes_per_block
+                    or config["group_size"] != values_per_block):
+                raise ValueError(f"Invalid packed {quant.name} shape for {name}: {data.shape}")
+            data = data.numpy().reshape(data.shape[0], -1)
+
+            expert = re.fullmatch(r"backbone\.layers\.(\d+)\.mixer\.experts\.(\d+)\.(up_proj|down_proj)\.weight", name)
+            if expert is None:
+                self.gguf_writer.add_tensor(self.map_tensor_name(name), data, raw_dtype=quant)
+                continue
+
+            bid, eid = int(expert[1]), int(expert[2])
+            proj = expert[3]
+            new_name = self.map_tensor_name(f"model.layers.{bid}.mlp.experts.{proj}.weight")
+            count = self.block_configs[bid]["n_routed_experts"]
+            if not 0 <= eid < count:
+                raise ValueError(f"Invalid expert index in {name}")
+            if new_name not in packed:
+                packed[new_name] = (np.empty((count, *data.shape), dtype=np.uint8), quant, set())
+            merged, merged_quant, ids = packed[new_name]
+            if data.shape != merged.shape[1:] or quant != merged_quant or eid in ids:
+                raise ValueError(f"Mismatched packed expert tensor {name}")
+            merged[eid] = data
+            ids.add(eid)
+            if len(ids) == count:
+                self.gguf_writer.add_tensor(new_name, merged, raw_dtype=quant)
+                del packed[new_name]
+
+        if packed:
+            raise ValueError(f"Incomplete packed expert tensors: {', '.join(packed)}")
 
     def set_gguf_parameters(self):
         GraniteHybridModel.set_gguf_parameters(self)
